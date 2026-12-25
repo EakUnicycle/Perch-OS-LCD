@@ -1,0 +1,96 @@
+name: build-perch-cyd
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "portal/**"
+      - "platformio.ini"
+      - "book_convert.py"
+      - ".github/workflows/build-perch-cyd.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-perch-cyd
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO, Pillow, and esptool
+        run: pip install --upgrade pip platformio pillow esptool
+
+      - name: Prepare placeholder data/book.txt if missing
+        run: |
+          mkdir -p data
+          if [ ! -f data/book.txt ]; then
+            printf '\x02Placeholder\nAuthor\n\x01Chapter 1\nBuild artifact placeholder.\n' > data/book.txt
+          fi
+
+      - name: Build Perch firmware for ES3C28P
+        run: pio run -e es3c28p
+
+      - name: Merge binaries for single-file web flashing
+        run: |
+          BUILD_DIR=".pio/build/es3c28p"
+          APP_OFFSET="0x10000"
+
+          for csv in "$BUILD_DIR/partitions.csv" "partitions.csv"; do
+            if [ -f "$csv" ]; then
+              PARSED=$(awk -F',' '
+                $0 !~ /^[[:space:]]*#/ && $1 ~ /app/ && $2 ~ /app/ {
+                  gsub(/^[[:space:]]+|[[:space:]]+$/, "", $4);
+                  if ($4 != "") { print $4; exit }
+                }
+              ' "$csv")
+              if [ -n "$PARSED" ]; then
+                APP_OFFSET="$PARSED"
+                break
+              fi
+            fi
+          done
+
+          echo "Using app offset: $APP_OFFSET"
+
+          ARGS=(
+            --chip esp32s3
+            merge_bin
+            -o "$BUILD_DIR/perch-es3c28p-merged.bin"
+            --flash_mode qio
+            --flash_size 16MB
+            0x0 "$BUILD_DIR/bootloader.bin"
+            0x8000 "$BUILD_DIR/partitions.bin"
+          )
+
+          if [ -f "$BUILD_DIR/boot_app0.bin" ]; then
+            ARGS+=(0xe000 "$BUILD_DIR/boot_app0.bin")
+          fi
+
+          ARGS+=("$APP_OFFSET" "$BUILD_DIR/firmware.bin")
+
+          python -m esptool "${ARGS[@]}"
+          ls -lh "$BUILD_DIR"/*.bin
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: perch-es3c28p-${{ github.sha }}
+          path: |
+            .pio/build/es3c28p/perch-es3c28p-merged.bin
+            .pio/build/es3c28p/bootloader.bin
+            .pio/build/es3c28p/partitions.bin
+            .pio/build/es3c28p/firmware.bin
+            .pio/build/es3c28p/boot_app0.bin
+          if-no-files-found: ignore
+          retention-days: 14
